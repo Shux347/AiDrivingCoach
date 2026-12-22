@@ -38,6 +38,7 @@ class LapSample:
     gear: int
     rear_slip_ratio: float    # peak rear wheelspin magnitude at this instant
     front_slip_angle: float   # peak front slip-angle magnitude at this instant
+    rpm: int = 0              # engine RPM at this instant
 
 
 @dataclass(slots=True)
@@ -63,7 +64,7 @@ class Lap:
         if not self.samples:
             return {k: np.empty(0) for k in
                     ("distance", "speed", "throttle", "brake", "steer",
-                     "gear", "rear_slip", "front_slip")}
+                     "gear", "rear_slip", "front_slip", "rpm")}
         dist = np.fromiter((s.lap_distance for s in self.samples), dtype=float)
         order = np.argsort(dist, kind="stable")
         cols = {
@@ -75,6 +76,7 @@ class Lap:
             "gear": np.fromiter((s.gear for s in self.samples), dtype=float),
             "rear_slip": np.fromiter((s.rear_slip_ratio for s in self.samples), dtype=float),
             "front_slip": np.fromiter((s.front_slip_angle for s in self.samples), dtype=float),
+            "rpm": np.fromiter((s.rpm for s in self.samples), dtype=float),
         }
         cols = {k: v[order] for k, v in cols.items()}
         # Keep strictly-increasing distance. On a flashback the car rewinds and
@@ -102,6 +104,7 @@ class TelemetryAggregator:
         self._last_lap_num: Optional[int] = None
         # rolling "latest known" state, merged into each sample
         self._lap_distance = 0.0
+        self._lap_distance_history: list[tuple[int, float]] = []
         self._rear_slip = 0.0
         self._front_slip = 0.0
         self._lap_invalid = 0
@@ -164,6 +167,7 @@ class TelemetryAggregator:
             # First lap frame seen — begin tracking. Seed the sticky flag from
             # this frame: if we joined mid-lap and it's already invalid, keep it.
             self._begin_lap(frame, lap, seed_invalid=lap.current_lap_invalid)
+            self._remember_lap_distance(frame, lap)
             self._trace_event("BEGIN (first frame)", frame, lap)
             return
 
@@ -176,6 +180,7 @@ class TelemetryAggregator:
             # so the first post-restart frame may still carry the stale 1; a
             # genuine invalidation of the fresh lap re-appears on its own frames.
             self._begin_lap(frame, lap, seed_invalid=0)
+            self._remember_lap_distance(frame, lap)
             self._trace_event("SESSION RESTART -> fresh lap", frame, lap)
             return
 
@@ -194,6 +199,7 @@ class TelemetryAggregator:
             # lap's 1. Ignoring it here avoids inheriting stale invalidity; a
             # genuine invalidation of this lap will re-appear on its own frames.
             self._begin_lap(frame, lap, seed_invalid=0)
+            self._remember_lap_distance(frame, lap)
             return
 
         if lap.total_distance < self._last_total_distance - self._REWIND_DROP_M:
@@ -218,6 +224,7 @@ class TelemetryAggregator:
             self._lap_invalid = 1
         self._session_uid = frame.session_uid
         self._last_total_distance = lap.total_distance
+        self._remember_lap_distance(frame, lap)
 
     def _begin_lap(self, frame: Frame, lap, *, seed_invalid: int) -> None:
         """Start tracking a fresh lap and reset the restart-detection baseline."""
@@ -226,6 +233,20 @@ class TelemetryAggregator:
         self._last_total_distance = lap.total_distance
         self._current = Lap(lap_number=lap.current_lap_num)
         self._lap_invalid = seed_invalid
+        self._lap_distance_history.clear()
+
+    def _remember_lap_distance(self, frame: Frame, lap) -> None:
+        if frame.overall_frame_identifier:
+            self._lap_distance_history.append((frame.overall_frame_identifier, lap.lap_distance))
+            del self._lap_distance_history[:-32]
+
+    def _sample_distance(self, frame: Frame) -> float:
+        if frame.overall_frame_identifier and self._lap_distance_history:
+            return min(
+                self._lap_distance_history,
+                key=lambda item: abs(item[0] - frame.overall_frame_identifier),
+            )[1]
+        return self._lap_distance
 
     def _is_session_restart(self, frame: Frame, lap) -> bool:
         """True if the whole SESSION was restarted since the last lap frame.
@@ -254,7 +275,7 @@ class TelemetryAggregator:
         assert tel is not None
         self._current.samples.append(
             LapSample(
-                lap_distance=self._lap_distance,
+                lap_distance=self._sample_distance(frame),
                 speed=float(tel.speed),
                 throttle=tel.throttle,
                 brake=tel.brake,
@@ -262,6 +283,7 @@ class TelemetryAggregator:
                 gear=tel.gear,
                 rear_slip_ratio=self._rear_slip,
                 front_slip_angle=self._front_slip,
+                rpm=tel.engine_rpm,
             )
         )
 

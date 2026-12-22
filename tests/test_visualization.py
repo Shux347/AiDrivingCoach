@@ -1,4 +1,5 @@
 import os
+import re
 
 from f1coach.telemetry import Lap, LapSample
 from f1coach.corners import Corner
@@ -16,6 +17,33 @@ def _lap(number: int, speed_offset: float) -> Lap:
     )
 
 
+def _assert_svg_text_does_not_overlap(svg: str) -> None:
+    text_boxes = []
+    for attributes, content in re.findall(r"<text\b([^>]*)>(.*?)</text>", svg, re.DOTALL):
+        if "transform=" in attributes:
+            continue
+        x_match = re.search(r'\bx="([0-9.]+)"', attributes)
+        y_match = re.search(r'\by="([0-9.]+)"', attributes)
+        size_match = re.search(r'font-size="([0-9.]+)', attributes)
+        if not x_match or not y_match:
+            continue
+        font_size = float(size_match.group(1)) if size_match else 13.0
+        label = re.sub(r"<[^>]+>", "", content)
+        width = max(font_size, len(label) * font_size * 0.56)
+        x = float(x_match.group(1))
+        if 'text-anchor="middle"' in attributes:
+            x -= width / 2
+        elif 'text-anchor="end"' in attributes:
+            x -= width
+        text_boxes.append((x, x + width, float(y_match.group(1)), font_size, label))
+
+    for index, first in enumerate(text_boxes):
+        for second in text_boxes[index + 1:]:
+            same_line = abs(first[2] - second[2]) < max(first[3], second[3]) * 0.75
+            horizontal_overlap = first[0] < second[1] and second[0] < first[1]
+            assert not (same_line and horizontal_overlap), f"Overlapping SVG labels: {first[-1]!r} and {second[-1]!r}"
+
+
 def test_render_saves_each_lap_and_compares_recent_speed_traces(tmp_path):
     renderer = LapChartRenderer("test_track", str(tmp_path))
 
@@ -30,13 +58,22 @@ def test_render_saves_each_lap_and_compares_recent_speed_traces(tmp_path):
     assert "LAP DISTANCE (M)" in chart
     assert "SPEED (KM/H)" in chart
     assert chart.count("C ") > 50
+    assert 'class="chart-hover-target"' in chart
+    assert 'class="chart-hover-line"' in chart
+    assert 'class="speed-trace"' in chart
+    assert chart.count("F1 DRIVING COACH / TELEMETRY") == 1
     live_chart = open(renderer.live_path, encoding="utf-8").read()
-    assert 'http-equiv="refresh" content="2"' in live_chart
+    assert 'http-equiv="refresh"' not in live_chart
+    assert "setInterval(refreshDashboard,2000)" in live_chart
     assert "Lap 2 (current)" in live_chart
     assert 'data-chart="speed"' in live_chart
-    assert 'data-chart="throttle"' in live_chart
-    assert 'THROTTLE (%)' in live_chart
+    assert 'data-chart="gear"' not in live_chart
+    assert 'data-chart="rpm"' not in live_chart
+    assert "GEAR" not in live_chart
+    assert "RPM" not in live_chart
+    assert "LAP DISTANCE (M)" in live_chart
     assert "localStorage.setItem(selectionKey" in live_chart
+    assert "wireChartHover" in live_chart
     assert "localStorage.getItem(selectionKey)" in live_chart
 
 
@@ -50,7 +87,16 @@ def test_render_uses_reference_corner_speeds_as_target_curve(tmp_path):
 
     chart = open(path, encoding="utf-8").read()
     assert "Reference target" in chart
+    assert 'stroke="#35d07f"' in chart
     assert 'stroke-dasharray="10 8"' in chart
+
+
+def test_rendered_svg_text_does_not_overlap(tmp_path):
+    renderer = LapChartRenderer("mexico", str(tmp_path))
+    dashboard = open(renderer.render(_lap(1, 0.0)), encoding="utf-8").read()
+
+    for svg in re.findall(r"<svg\b.*?</svg>", dashboard, re.DOTALL):
+        _assert_svg_text_does_not_overlap(svg)
 
 
 def test_render_prefers_recorded_reference_samples(tmp_path):
@@ -84,7 +130,6 @@ def test_matching_reference_uses_previous_lap_for_comparison(tmp_path):
 
     dashboard = open(dashboard_path, encoding="utf-8").read()
     assert "Previous lap 1 (latest matched reference)" in dashboard
-    assert "Lap 1 (comparison)" in dashboard
     assert "Lap 2 (current)" not in dashboard
 
 
@@ -156,5 +201,8 @@ def test_dashboard_keeps_multiple_track_tabs(tmp_path):
     assert 'data-track="mexico"' in dashboard
     assert 'data-track="brazil"' in dashboard
     assert dashboard.count('data-chart="speed"') == 2
-    assert dashboard.count('data-chart="throttle"') == 2
+    assert dashboard.count('class="chart-hover-target"') == dashboard.count('data-chart="speed"')
+    assert dashboard.count('class="chart-hover-line"') == dashboard.count('data-chart="speed"')
+    assert 'data-chart="gear"' not in dashboard
+    assert 'data-chart="rpm"' not in dashboard
     assert dashboard.count('class="chart-grid"') == 2
