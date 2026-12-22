@@ -98,6 +98,37 @@ def test_aggregator_lap_boundary():
     assert len(completed[0]) > 0
 
 
+def test_aggregator_matches_telemetry_to_lap_frame_distance():
+    """A delayed telemetry packet keeps its own spatial position."""
+    completed = []
+    agg = TelemetryAggregator(on_lap_complete=completed.append)
+
+    lap_packet = mock.build_lap_data_packet(
+        lap_distance=950.0, current_lap_num=1, total_distance=950.0,
+    )
+    lap_header = packets.parse_header(lap_packet)
+    lap_frame = packets.parse_lap_data(lap_packet, lap_header)
+    from f1coach.receiver import Frame
+    agg.consume(Frame(session_time=0.0, lap=lap_frame, overall_frame_identifier=100))
+
+    later_packet = mock.build_lap_data_packet(
+        lap_distance=3000.0, current_lap_num=1, total_distance=3000.0,
+    )
+    later_header = packets.parse_header(later_packet)
+    later_frame = packets.parse_lap_data(later_packet, later_header)
+    agg.consume(Frame(session_time=0.0, lap=later_frame, overall_frame_identifier=200))
+
+    telemetry_packet = mock.build_car_telemetry_packet(
+        speed=70, throttle=0.0, brake=1.0,
+    )
+    telemetry_header = packets.parse_header(telemetry_packet)
+    telemetry_frame = packets.parse_car_telemetry(telemetry_packet, telemetry_header)
+    agg.consume(Frame(session_time=0.0, telemetry=telemetry_frame, overall_frame_identifier=100))
+
+    assert agg._current is not None
+    assert agg._current.samples[-1].lap_distance == 950.0
+
+
 def test_receiver_decode_dispatch():
     pkt = mock.build_motion_ex_packet(rear_slip_ratio=0.5, front_slip_angle=0.1)
     frame = UDPReceiver._decode(pkt)

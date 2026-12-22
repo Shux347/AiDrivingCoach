@@ -15,6 +15,8 @@ evaluation + audio playback), which lives entirely on the coaching thread.
 from __future__ import annotations
 
 import argparse
+import functools
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import os
 import queue
 import sys
@@ -33,6 +35,20 @@ from f1coach.receiver import Frame, HeartbeatMonitor, UDPReceiver
 from f1coach.telemetry import Lap, LapSample, TelemetryAggregator
 from f1coach.tts import Speaker
 from f1coach.visualization import LapChartRenderer
+
+
+class _DashboardHandler(SimpleHTTPRequestHandler):
+    """Serve the generated dashboard without logging every polling request."""
+
+    def log_message(self, format: str, *args: object) -> None:
+        return
+
+    def copyfile(self, source: object, outputfile: object) -> None:
+        try:
+            super().copyfile(source, outputfile)  # type: ignore[arg-type]
+        except (BrokenPipeError, ConnectionResetError):
+            # Browsers can cancel a poll while the response is still streaming.
+            return
 
 
 class Coach:
@@ -60,10 +76,13 @@ class Coach:
         self.ai = AICoach()
         self.speaker = Speaker()
         chart_dir = config.LAP_CHART_DIR or os.path.join(config.REFERENCE_LAP_DIR, "charts")
+        self.chart_dir = chart_dir
         self.chart_renderer = LapChartRenderer(self.track, chart_dir)
         self.heartbeat = HeartbeatMonitor(self.receiver) if config.HEARTBEAT_ENABLED else None
         self._stop = threading.Event()
         self._threads: List[threading.Thread] = []
+        self._dashboard_server: ThreadingHTTPServer | None = None
+        self._dashboard_thread: threading.Thread | None = None
 
         loaded = reference.load_reference(self.track)
         self.ref_corners: Optional[List[Corner]] = loaded[0] if loaded else None
@@ -172,7 +191,24 @@ class Coach:
         return False
 
     # -- lifecycle ---------------------------------------------------------
+    def _start_dashboard_server(self) -> None:
+        handler = functools.partial(_DashboardHandler, directory=self.chart_dir)
+        try:
+            server = ThreadingHTTPServer(("127.0.0.1", config.DASHBOARD_PORT), handler)
+        except OSError:
+            server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+            print(f"Dashboard port {config.DASHBOARD_PORT} is busy; using port {server.server_port}.")
+        self._dashboard_server = server
+        self._dashboard_thread = threading.Thread(
+            target=server.serve_forever,
+            name="dashboard-server",
+            daemon=True,
+        )
+        self._dashboard_thread.start()
+        print(f"Dashboard: http://127.0.0.1:{server.server_port}/live_dashboard.html")
+
     def start(self) -> None:
+        self._start_dashboard_server()
         self.receiver.start()
         if self.heartbeat is not None:
             self.heartbeat.start()
@@ -191,6 +227,11 @@ class Coach:
 
     def stop(self) -> None:
         self._stop.set()
+        if self._dashboard_server is not None:
+            self._dashboard_server.shutdown()
+            self._dashboard_server.server_close()
+            if self._dashboard_thread is not None:
+                self._dashboard_thread.join(timeout=2.0)
         if self.heartbeat is not None:
             self.heartbeat.stop()
         self.receiver.stop()
